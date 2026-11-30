@@ -201,22 +201,33 @@ class SchoolSoftPlusCoordinator(DataUpdateCoordinator[dict[int, ChildData]]):
             return
         if menu.is_pdf:
             week, days = await menu_mod.async_parse_pdf(menu)
-            await self._async_store(menu, week, days, "tolkad från PDF")
-            self._apply_parsed(menu, week, days, "tolkad från PDF")
+            status = "tolkad från PDF"
+            if not days:
+                # No text in the PDF: it is probably just a picture of the menu. OCR it.
+                images = await menu_mod.async_pdf_images(menu)
+                if images:
+                    text, week, days = await menu_mod.async_ocr(menu, await self._async_tessdata(), images[0])
+                    menu.ocr_text = text
+                    _LOGGER.info("SchoolSoft menu OCR text (image in PDF):\n%s", text)
+                    status = "tolkad med OCR"
+            await self._async_store(menu, week, days, status)
+            self._apply_parsed(menu, week, days, status)
         elif menu.is_image and allow_ai and self.config_entry.options.get(CONF_AI_TASK):
             menu.parse_status = "väntar på AI-tolkning"
             self._schedule_ai_parse()
         elif menu.is_image:
-            tessdata = await menu_mod.async_ensure_tessdata(
-                get_async_client(self.hass), self.hass.config.path(".storage", f"{DOMAIN}_tessdata")
-            )
-            text, week, days = await menu_mod.async_ocr(menu, tessdata)
+            text, week, days = await menu_mod.async_ocr(menu, await self._async_tessdata())
             menu.ocr_text = text
             _LOGGER.info("SchoolSoft menu OCR text:\n%s", text)
             await self._async_store(menu, week, days, "tolkad med OCR")
             self._apply_parsed(menu, week, days, "tolkad med OCR")
         else:
             menu.parse_status = f"okänt filformat ({menu.content_type})"
+
+    async def _async_tessdata(self) -> str:
+        return await menu_mod.async_ensure_tessdata(
+            get_async_client(self.hass), self.hass.config.path(".storage", f"{DOMAIN}_tessdata")
+        )
 
     async def _async_store(self, menu: SchoolMenu, week: int | None, days: dict[int, MenuDay], status: str) -> None:
         cache = await self._async_cache()

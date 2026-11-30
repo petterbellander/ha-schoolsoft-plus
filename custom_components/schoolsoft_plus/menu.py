@@ -28,14 +28,15 @@ WEEKDAYS = ("mandag", "tisdag", "onsdag", "torsdag", "fredag")
 WEEKDAY_LABELS = ("Måndag", "Tisdag", "Onsdag", "Torsdag", "Fredag")
 # Weekday heading, allowing OCR noise before it (e.g. "—-—D TORSDAG —").
 _DAY_RE = re.compile(
-    r"^[^A-Za-zÅÄÖåäö\n]*(?:[A-Za-zÅÄÖåäö]{1,2}\s+)?(m[åa]ndag|tisdag|onsdag|torsdag|fredag)\b[:\s]*",
+    r"^[^A-Za-zÅÄÖåäö\n]*(?:[A-Za-zÅÄÖåäö]{1,2}\s+)?(m[åa]ndag|tisdag|[oö]nsdag|torsdag|fredag)\b[:\s]*",
     re.I | re.M,
 )
 _WEEK_RE = re.compile(r"\b(?:v\.?|vecka|veckan?)\s*(\d{1,2})\b", re.I)
-_VEG_RE = re.compile(r"^\s*(?:dagens\s+)?(?:vegetariskt?|veg)\s*[:\-]\s*", re.I)
-_MAIN_RE = re.compile(r"^\s*dagens\s+r[äa]tt\s*[:\-]\s*", re.I)
+# Labels may be preceded by OCR noise from a small icon ("&g Dagens veg:").
+_VEG_RE = re.compile(r"^\s*(?:\S{1,3}\s+)?(?:dagens\s+)?(?:vegetariskt?|veg)\s*[:\-]\s*", re.I)
+_MAIN_RE = re.compile(r"^\s*(?:\S{1,3}\s+)?dagens\s+r[äa]tt\s*[:\-]\s*", re.I)
 # Bump when text parsing changes so cached PDF/OCR results are parsed again.
-PARSER_VERSION = 2
+PARSER_VERSION = 4
 _DRIVE_RE = re.compile(r"drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:[^#]*&)?id=)([\w-]+)")
 
 
@@ -220,15 +221,34 @@ def _pdf_text(content: bytes) -> str:
     return "\n".join((page.extract_text() or "") for page in reader.pages)
 
 
+def _insert_missing_days(text: str) -> str:
+    """Add a weekday heading OCR lost: a "Dagens rätt:" after the day's "Dagens veg:"
+    starts the next day."""
+    out: list[str] = []
+    day: int | None = None
+    veg_seen = False
+    for line in text.splitlines():
+        heading = _DAY_RE.match(line)
+        if heading:
+            day, veg_seen = WEEKDAYS.index(heading.group(1).lower().replace("å", "a").replace("ö", "o")), False
+        elif _VEG_RE.match(line):
+            veg_seen = True
+        elif _MAIN_RE.match(line) and veg_seen and day is not None and day + 1 < len(WEEKDAYS):
+            day, veg_seen = day + 1, False
+            out.append(WEEKDAYS[day].capitalize())
+        out.append(line)
+    return "\n".join(out)
+
+
 def parse_menu_text(text: str) -> tuple[int | None, dict[int, MenuDay]]:
     """Split a text menu on weekday headings. Returns (week, weekday index -> day)."""
     week_match = _WEEK_RE.search(text)
     week = int(week_match.group(1)) if week_match else None
-    parts = _DAY_RE.split(text)
+    parts = _DAY_RE.split(_insert_missing_days(text))
     days: dict[int, MenuDay] = {}
     # parts = [preamble, day1, body1, day2, body2, ...]
     for name, body in zip(parts[1::2], parts[2::2], strict=False):
-        idx = WEEKDAYS.index(name.lower().replace("å", "a"))
+        idx = WEEKDAYS.index(name.lower().replace("å", "a").replace("ö", "o"))
         # Skip lines without a real word (dashes and other heading decoration).
         lines = [ln.strip() for ln in body.splitlines() if re.search(r"[A-Za-zÅÄÖåäö]{2,}", ln)]
         if not lines:
@@ -244,6 +264,10 @@ def parse_menu_text(text: str) -> tuple[int | None, dict[int, MenuDay]]:
                 main, current, labelled = _MAIN_RE.sub("", ln), "main", True
             elif current == "main" and ln[:1].islower():
                 main += " " + ln
+            elif current == "main" and labelled and not veg:
+                # A second dish right after "Dagens rätt:" is the vegetarian one whose
+                # label OCR lost.
+                veg, current = ln, "veg"
             elif current == "veg" and (ln[:1].islower() or not labelled):
                 veg += " " + ln
             elif current == "veg" and labelled:
@@ -259,6 +283,19 @@ def parse_menu_text(text: str) -> tuple[int | None, dict[int, MenuDay]]:
 async def async_parse_pdf(menu: SchoolMenu) -> tuple[int | None, dict[int, MenuDay]]:
     text = await asyncio.get_running_loop().run_in_executor(None, _pdf_text, menu.content)
     return parse_menu_text(text)
+
+
+def _pdf_images(content: bytes) -> list[bytes]:
+    """Images embedded in the PDF, largest first (for PDFs that are just a picture)."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(content))
+    images = [img.data for page in reader.pages for img in page.images]
+    return sorted(images, key=len, reverse=True)
+
+
+async def async_pdf_images(menu: SchoolMenu) -> list[bytes]:
+    return await asyncio.get_running_loop().run_in_executor(None, _pdf_images, menu.content)
 
 
 # -- OCR (images) ------------------------------------------------------------------
@@ -297,8 +334,10 @@ def _ocr(content: bytes, tessdata: str) -> str:
 
     image = Image.open(io.BytesIO(content))
     image = ImageOps.grayscale(image.convert("RGB"))
-    if image.width < 1800:
-        factor = 1800 / image.width
+    if image.width < 1800 or image.width > 3600:
+        # Small images are enlarged for Tesseract; very large ones (e.g. a page image
+        # inside a PDF) are shrunk so OCR stays fast.
+        factor = (1800 if image.width < 1800 else 3000) / image.width
         image = image.resize((int(image.width * factor), int(image.height * factor)), Image.LANCZOS)
     with tesserocr.PyTessBaseAPI(path=tessdata, lang=OCR_LANG, psm=tesserocr.PSM.AUTO) as api:
         api.SetImage(image)
@@ -311,13 +350,19 @@ def clean_ocr_text(text: str) -> str:
     for line in text.splitlines():
         line = re.sub(r"[|~_<>{}\[\]=*•®©™]+", " ", line)
         line = re.sub(r"\s{2,}", " ", line).strip(" .,-'\"")
+        # Icons in the margin are read as a short junk word before the text:
+        # "Wp Makaroner", "pra en Pannbiff", "ID vitlök".
+        line = re.sub(r"^(?:\S{1,3}\s+){1,2}(?=[A-ZÅÄÖ][a-zåäö]{2})", "", line)
+        line = re.sub(r"^[A-Z]{1,3}\s+(?=[a-zåäö]{3})", "", line)
         if re.search(r"[A-Za-zÅÄÖåäöÉé]{3,}", line):
             lines.append(line)
     return "\n".join(lines)
 
 
-async def async_ocr(menu: SchoolMenu, tessdata: str) -> tuple[str, int | None, dict[int, MenuDay]]:
-    raw = await asyncio.get_running_loop().run_in_executor(None, _ocr, menu.content, tessdata)
+async def async_ocr(
+    menu: SchoolMenu, tessdata: str, content: bytes | None = None
+) -> tuple[str, int | None, dict[int, MenuDay]]:
+    raw = await asyncio.get_running_loop().run_in_executor(None, _ocr, content or menu.content, tessdata)
     text = clean_ocr_text(raw)
     week, days = parse_menu_text(text)
     for day in days.values():
