@@ -23,6 +23,9 @@ _LOGGER = logging.getLogger(__name__)
 
 SCHOOL_INFO_PATH = "jsp/student/right_student_school.jsp"
 MAX_MENU_BYTES = 20 * 1024 * 1024
+# Overall limit for one menu download. httpx's timeout applies per read, so a
+# server trickling bytes could otherwise keep the request open indefinitely.
+MENU_DOWNLOAD_TIMEOUT = 120
 
 WEEKDAYS = ("mandag", "tisdag", "onsdag", "torsdag", "fredag")
 WEEKDAY_LABELS = ("Måndag", "Tisdag", "Onsdag", "Torsdag", "Fredag")
@@ -163,11 +166,21 @@ def _filename(headers: httpx.Headers, fallback: str) -> str:
 
 async def async_download(client: httpx.AsyncClient, link: str, label: str) -> SchoolMenu:
     url = download_url(link)
-    resp = await client.get(url, follow_redirects=True, timeout=60)
-    resp.raise_for_status()
-    content = resp.content
-    if len(content) > MAX_MENU_BYTES:
-        raise ValueError(f"Menu file too large ({len(content)} bytes)")
+    try:
+        async with asyncio.timeout(MENU_DOWNLOAD_TIMEOUT):
+            async with client.stream("GET", url, follow_redirects=True, timeout=60) as resp:
+                resp.raise_for_status()
+                declared = resp.headers.get("content-length", "")
+                if declared.isdigit() and int(declared) > MAX_MENU_BYTES:
+                    raise ValueError(f"Menu file too large ({declared} bytes)")
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    buf += chunk
+                    if len(buf) > MAX_MENU_BYTES:
+                        raise ValueError(f"Menu file too large (over {MAX_MENU_BYTES} bytes)")
+    except TimeoutError as err:
+        raise ValueError(f"Menu download took longer than {MENU_DOWNLOAD_TIMEOUT} s") from err
+    content = bytes(buf)
     ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
     if content[:4] == b"%PDF":
         ctype = "application/pdf"
