@@ -12,9 +12,12 @@ from dataclasses import dataclass, field
 import datetime as dt
 import hashlib
 import io
+import ipaddress
 import logging
 import re
+import socket
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 import httpx
@@ -26,6 +29,18 @@ MAX_MENU_BYTES = 20 * 1024 * 1024
 # Overall limit for one menu download. httpx's timeout applies per read, so a
 # server trickling bytes could otherwise keep the request open indefinitely.
 MENU_DOWNLOAD_TIMEOUT = 120
+# Google Drive normally redirects once or twice before serving the file.
+MAX_MENU_REDIRECTS = 5
+# The menu file is served back by the image entity, so only accept formats that
+# are identified by their first bytes and cannot carry scripts (no SVG/HTML).
+_MAGIC_TYPES = (
+    (b"%PDF", "application/pdf"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
+SAFE_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 WEEKDAYS = ("mandag", "tisdag", "onsdag", "torsdag", "fredag")
 WEEKDAY_LABELS = ("Måndag", "Tisdag", "Onsdag", "Torsdag", "Fredag")
@@ -71,7 +86,7 @@ class SchoolMenu:
 
     @property
     def is_image(self) -> bool:
-        return self.content_type.startswith("image/")
+        return self.content_type in SAFE_IMAGE_TYPES
 
     @property
     def is_pdf(self) -> bool:
@@ -164,32 +179,80 @@ def _filename(headers: httpx.Headers, fallback: str) -> str:
     return match.group(1) if match else fallback
 
 
+def _sniff_type(content: bytes) -> str | None:
+    """File type from the first bytes, or None if it is not an accepted format."""
+    for magic, ctype in _MAGIC_TYPES:
+        if content.startswith(magic):
+            return ctype
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _blocked_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return not addr.is_global or addr.is_multicast
+
+
+async def _async_resolve(host: str, port: int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return [ipaddress.ip_address(info[4][0].split("%", 1)[0]) for info in infos]
+
+
+async def _async_check_url(url: str) -> None:
+    """Refuse menu URLs that are not plain http(s) to a public address.
+
+    The link comes from a page the school edits, and a shared file can redirect
+    anywhere, so make sure Home Assistant is not sent to its own network.
+    """
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"Menu link is not an http(s) URL: {url}")
+    host = parts.hostname
+    try:
+        addrs = [ipaddress.ip_address(host)]
+    except ValueError:
+        try:
+            addrs = await _async_resolve(host, parts.port or (443 if parts.scheme == "https" else 80))
+        except OSError as err:
+            raise ValueError(f"Could not resolve menu host {host}: {err}") from err
+    if not addrs or any(_blocked_address(addr) for addr in addrs):
+        raise ValueError(f"Menu link points to a local or private address: {host}")
+
+
 async def async_download(client: httpx.AsyncClient, link: str, label: str) -> SchoolMenu:
     url = download_url(link)
     try:
         async with asyncio.timeout(MENU_DOWNLOAD_TIMEOUT):
-            async with client.stream("GET", url, follow_redirects=True, timeout=60) as resp:
-                resp.raise_for_status()
-                declared = resp.headers.get("content-length", "")
-                if declared.isdigit() and int(declared) > MAX_MENU_BYTES:
-                    raise ValueError(f"Menu file too large ({declared} bytes)")
-                buf = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    buf += chunk
-                    if len(buf) > MAX_MENU_BYTES:
-                        raise ValueError(f"Menu file too large (over {MAX_MENU_BYTES} bytes)")
+            for _ in range(MAX_MENU_REDIRECTS + 1):
+                await _async_check_url(url)
+                # Redirects are followed by hand so every hop is checked.
+                async with client.stream("GET", url, follow_redirects=False, timeout=60) as resp:
+                    if resp.is_redirect:
+                        url = urljoin(str(resp.url), resp.headers["location"])
+                        continue
+                    resp.raise_for_status()
+                    declared = resp.headers.get("content-length", "")
+                    if declared.isdigit() and int(declared) > MAX_MENU_BYTES:
+                        raise ValueError(f"Menu file too large ({declared} bytes)")
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        buf += chunk
+                        if len(buf) > MAX_MENU_BYTES:
+                            raise ValueError(f"Menu file too large (over {MAX_MENU_BYTES} bytes)")
+                    break
+            else:
+                raise ValueError(f"Menu link redirected more than {MAX_MENU_REDIRECTS} times")
     except TimeoutError as err:
         raise ValueError(f"Menu download took longer than {MENU_DOWNLOAD_TIMEOUT} s") from err
     content = bytes(buf)
-    ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-    if content[:4] == b"%PDF":
-        ctype = "application/pdf"
-    elif content[:8] == b"\x89PNG\r\n\x1a\n":
-        ctype = "image/png"
-    elif content[:3] == b"\xff\xd8\xff":
-        ctype = "image/jpeg"
-    elif ctype.startswith("text/html"):
-        raise ValueError("Menu link returned a web page, not a file (is it shared publicly?)")
+    ctype = _sniff_type(content)
+    if ctype is None:
+        declared_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+        if declared_type.startswith("text/html"):
+            raise ValueError("Menu link returned a web page, not a file (is it shared publicly?)")
+        raise ValueError(f"Menu file is not a PDF, PNG, JPEG, GIF or WebP ({declared_type or 'unknown type'})")
     filename = _filename(resp.headers, url.rsplit("/", 1)[-1])
     if not label:
         match = _WEEK_RE.search(filename)
@@ -198,7 +261,7 @@ async def async_download(client: httpx.AsyncClient, link: str, label: str) -> Sc
         link=link,
         label=label,
         content=content,
-        content_type=ctype or "application/octet-stream",
+        content_type=ctype,
         filename=filename,
         digest=hashlib.sha256(content).hexdigest(),
         fetched=dt.datetime.now(dt.UTC),
